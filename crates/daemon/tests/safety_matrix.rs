@@ -310,8 +310,8 @@ async fn both_sides_changed_keeps_both_versions() {
 
     // Nothing is unrecoverable.
     let all = f.recoverable();
-    assert!(all.contains(&"local-entries".to_string()), "{all:?}");
-    assert!(all.contains(&"remote-entries".to_string()), "{all:?}");
+    assert!(all.iter().any(|i| i == "local-entries"), "{all:?}");
+    assert!(all.iter().any(|i| i == "remote-entries"), "{all:?}");
 }
 
 /// **The case that would have reproduced the original bug.** With identical
@@ -341,11 +341,8 @@ async fn equal_mtimes_still_leave_a_usable_database() {
 
     // And both versions survived somewhere.
     let all = f.recoverable();
-    assert!(
-        all.contains(&"local-entries-and-more".to_string()),
-        "{all:?}"
-    );
-    assert!(all.contains(&"remote-entries".to_string()), "{all:?}");
+    assert!(all.iter().any(|i| i == "local-entries-and-more"), "{all:?}");
+    assert!(all.iter().any(|i| i == "remote-entries"), "{all:?}");
 
     assert!(
         conflicts.iter().any(|c| c.restored_canonical),
@@ -381,7 +378,7 @@ async fn a_propagated_delete_is_recoverable_from_a_snapshot() {
     let mut snapshots = Vec::new();
     collect_contents(&f.local.join(VERSIONS_DIR), &mut snapshots);
     assert!(
-        snapshots.contains(&"the only copy".to_string()),
+        snapshots.iter().any(|i| i == "the only copy"),
         "a propagated delete must leave a snapshot behind: {snapshots:?}"
     );
 }
@@ -496,10 +493,7 @@ async fn an_interrupted_run_recovers_by_itself() {
         "the next run should recover without manual intervention: {outcome:?}"
     );
     let all = f.recoverable();
-    assert!(
-        all.contains(&"v2-after-interruption".to_string()),
-        "{all:?}"
-    );
+    assert!(all.iter().any(|i| i == "v2-after-interruption"), "{all:?}");
 }
 
 /// A workdir wiped entirely is the first-run path, which must establish a
@@ -643,7 +637,7 @@ async fn offline_edits_then_a_sync_keeps_the_latest_and_the_history() {
     collect_contents(&f.local.join(VERSIONS_DIR), &mut snapshots);
     for v in ["v0", "v1", "v2"] {
         assert!(
-            snapshots.contains(&v.to_string()),
+            snapshots.iter().any(|i: &String| i == v),
             "{v} should still be recoverable: {snapshots:?}"
         );
     }

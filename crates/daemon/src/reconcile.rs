@@ -489,8 +489,8 @@ mod tests {
                     .unwrap(),
             );
         }
-        assert!(contents.contains(&"LOCAL-ENTRIES-longer".to_string()));
-        assert!(contents.contains(&"REMOTE".to_string()));
+        assert!(contents.iter().any(|i| i == "LOCAL-ENTRIES-longer"));
+        assert!(contents.iter().any(|i| i == "REMOTE"));
     }
 
     /// Size decides first, because a password database that has grown has
