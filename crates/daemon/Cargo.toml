@@ -29,5 +29,7 @@ fuser              = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `start_paused`, so scheduler tests do not wait out real tick intervals.
+tokio    = { workspace = true, features = ["test-util"] }
 filetime = { workspace = true }
 toml     = { workspace = true }

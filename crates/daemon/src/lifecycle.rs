@@ -46,6 +46,25 @@ pub enum Event {
 /// here.
 pub const INHIBIT_BUDGET: Duration = Duration::from_secs(3);
 
+/// Reduce a backlog of events to what is still true.
+///
+/// Only the latest of `Suspending`/`Resumed` matters: if the daemon was too
+/// slow to see `Suspending` before the machine woke, tearing the mounts down
+/// and then remounting them just flaps them for nothing.
+pub fn coalesce(events: Vec<Event>) -> Vec<Event> {
+    let last_power = events
+        .iter()
+        .rposition(|e| matches!(e, Event::Suspending | Event::Resumed));
+    events
+        .into_iter()
+        .enumerate()
+        .filter(|(index, event)| {
+            !matches!(event, Event::Suspending | Event::Resumed) || Some(*index) == last_power
+        })
+        .map(|(_, event)| event)
+        .collect()
+}
+
 /// NetworkManager's `NM_STATE_*` values. We only care about "fully usable".
 const NM_STATE_CONNECTED_GLOBAL: u32 = 70;
 
@@ -125,12 +144,10 @@ async fn spawn_sleep_watch(conn: Connection, tx: mpsc::Sender<Event>) {
                 // completes; right now we are already inside the delay window
                 // that our previously-held inhibitor created.
                 info!("suspending: pausing work");
+                // No waiting here: sleeping in this loop would delay reading
+                // the `Resumed` signal that follows. The consumer drops the
+                // inhibitor itself once the mounts are released.
                 let _ = tx.send(Event::Suspending).await;
-
-                // Give the daemon its budget, then let go. Whether or not it
-                // finished, we must not hold systemd up beyond the limit.
-                tokio::time::sleep(INHIBIT_BUDGET).await;
-                debug!("releasing the sleep inhibitor");
             } else {
                 info!("resumed from suspend");
                 let _ = tx.send(Event::Resumed).await;
@@ -398,6 +415,28 @@ mod tests {
             rx.is_ok(),
             "subscribe() must not hang when buses are missing"
         );
+    }
+
+    #[test]
+    fn a_backlog_keeps_only_the_latest_power_event() {
+        assert_eq!(
+            coalesce(vec![Event::Suspending, Event::Resumed]),
+            vec![Event::Resumed]
+        );
+        assert_eq!(
+            coalesce(vec![
+                Event::Resumed,
+                Event::NetworkOffline,
+                Event::Suspending
+            ]),
+            vec![Event::NetworkOffline, Event::Suspending]
+        );
+    }
+
+    #[test]
+    fn coalescing_leaves_other_events_alone() {
+        let events = vec![Event::NetworkOnline, Event::ScreenLocked, Event::Suspending];
+        assert_eq!(coalesce(events.clone()), events);
     }
 
     #[test]

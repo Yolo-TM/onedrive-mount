@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod bisync;
+pub mod bisync_syncer;
 pub mod configwatch;
 pub mod index;
 pub mod lifecycle;
@@ -19,6 +20,10 @@ pub mod mountloop;
 pub mod notify;
 pub mod odfs;
 pub mod outbox;
+pub mod pin_command;
+pub mod pin_syncer;
+pub mod pin_worker;
+pub mod pin_worker_handle;
 pub mod pins;
 pub mod pinwatch;
 pub mod rclone;
@@ -27,3 +32,6 @@ pub mod resolve;
 pub mod sdnotify;
 pub mod server;
 pub mod snapshot;
+#[cfg(test)]
+mod test_support;
+pub mod work_gate;

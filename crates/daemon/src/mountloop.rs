@@ -9,6 +9,10 @@
 //! This task is also where lifecycle events land, because every one of them
 //! (suspend, resume, network, lock) ultimately means "do something to the
 //! mounts".
+//!
+//! Nothing here may run for long. Syncs and outbox replays live on the pin
+//! worker (`pin_worker.rs`); this loop only sends it commands. Otherwise a sync
+//! stuck on a dead network delays `Suspending` past logind's inhibitor window.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,12 +24,13 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::app::{App, Control};
+use crate::bisync_syncer::BisyncSyncer;
 use crate::lifecycle::{self, Event};
 use crate::mount::Supervisor;
-use crate::notify::{self, Notifier};
-use crate::outbox;
-use crate::pins::{self, Scheduler, Trigger};
-use crate::pinwatch;
+use crate::pin_command::PinCommand;
+use crate::pin_worker::PinWorker;
+use crate::pin_worker_handle::PinWorkerHandle;
+use crate::pins::Trigger;
 
 /// How often the supervisor reconciles: checks children, probes liveness, and
 /// starts anything that should be running.
@@ -40,11 +45,6 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 /// noise and a spurious restart.
 const RESUME_SETTLE: Duration = Duration::from_secs(3);
 
-/// How often the pin scheduler is examined. Fine-grained relative to the pin
-/// intervals so a debounced local change is acted on promptly rather than
-/// waiting out the reconcile tick.
-const PIN_TICK: Duration = Duration::from_secs(2);
-
 /// How often to check whether any remote's index is due for a full crawl.
 /// Coarse on purpose — crawl intervals are measured in hours — this is just
 /// how promptly a newly-elapsed interval is noticed.
@@ -52,32 +52,31 @@ const INDEX_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
 pub async fn run(
     app: Arc<App>,
+    control_rx: mpsc::Receiver<Control>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let lifecycle_rx = lifecycle::subscribe().await;
+    let supervisor = Supervisor::new(app.paths.clone());
+    let pins = PinWorker::spawn(Arc::clone(&app), BisyncSyncer, shutdown.clone());
+
+    drive(app, control_rx, shutdown, lifecycle_rx, supervisor, &pins).await;
+
+    // A sync that is mid-flight is allowed to finish rather than being killed
+    // halfway through a bisync.
+    pins.finish().await;
+}
+
+/// The loop itself, with its inputs injected so tests can drive it.
+async fn drive(
+    app: Arc<App>,
     mut control_rx: mpsc::Receiver<Control>,
     mut shutdown: watch::Receiver<bool>,
+    mut lifecycle_rx: mpsc::Receiver<Event>,
+    mut supervisor: Supervisor,
+    pins: &PinWorkerHandle,
 ) {
-    let mut supervisor = Supervisor::new(app.paths.clone());
-
     let mut reconcile = tokio::time::interval(RECONCILE_INTERVAL);
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let mut lifecycle_rx = lifecycle::subscribe().await;
-    // Unit tests drive this loop for real; they must not reach the desktop.
-    let mut notifier = if cfg!(test) {
-        Notifier::disabled()
-    } else {
-        Notifier::connect().await
-    };
-    let mut scheduler = Scheduler::default();
-
-    // Watch the pinned directories so a save syncs in seconds rather than at
-    // the next interval. Kept alive for as long as we run.
-    let (mut pin_changes, mut _pin_watchers) = pinwatch::watch(&app.config(), &app.paths);
-
-    let mut pin_tick = tokio::time::interval(PIN_TICK);
-    pin_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let mut reassert = tokio::time::interval(notify::REASSERT_INTERVAL);
-    reassert.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut index_tick = tokio::time::interval(INDEX_CHECK_INTERVAL);
     index_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -95,18 +94,138 @@ pub async fn run(
     // machine without NM still works.
     let mut online = true;
     let mut suspended = false;
+    // Set on resume: nothing judges the mounts before this moment.
+    let mut settle_until: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
+            // Lifecycle first: when a tick and `Suspending` are both ready, the
+            // mounts must be released before anything else gets a turn.
+            biased;
+
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
                 }
             }
 
+            Some(first) = lifecycle_rx.recv() => {
+                let mut backlog = vec![first];
+                while let Ok(event) = lifecycle_rx.try_recv() {
+                    backlog.push(event);
+                }
+                for event in lifecycle::coalesce(backlog) {
+                    match event {
+                    Event::Suspending => {
+                        suspended = true;
+                        settle_until = None;
+                        pins.set_suspended(true);
+                        app.notifier().watchdog_suspend();
+                        app.set_daemon_state(DaemonState::Suspending);
+                        // Checkpoint only. A sync here would not fit inside
+                        // logind's delay window, and being killed halfway
+                        // through one is worse than not starting it.
+                        if let Err(e) = app.with_store(|s| s.heartbeat(chrono::Utc::now())) {
+                            debug!(error = %e, "could not checkpoint before suspend");
+                        }
+                        app.event(corelog::Level::Info, None, "lifecycle", "suspending");
+
+                        // Detach the FUSE mounts: a mount that is frozen or
+                        // hung on the network blocks its clients where the
+                        // freezer cannot reach them, and suspend then fails
+                        // and retries for minutes.
+                        supervisor.release_for_suspend(lifecycle::INHIBIT_BUDGET).await;
+                        for remote in &app.config().remotes {
+                            app.set_mount_status(&remote.name, supervisor.status(&remote.name));
+                        }
+                        // Done: let logind suspend now instead of waiting out
+                        // its delay. A new one is taken on resume.
+                        inhibitor = None;
+                    }
+
+                    Event::Resumed => {
+                        suspended = false;
+                        pins.set_suspended(false);
+                        app.notifier().watchdog_resume();
+                        info!("resumed; re-checking mounts");
+                        app.event(corelog::Level::Info, None, "lifecycle", "resumed from suspend");
+
+                        if inhibitor.is_none()
+                            && let Some(conn) = &system_bus
+                        {
+                            inhibitor = lifecycle::inhibit_sleep(conn).await;
+                        }
+
+                        // Let the network settle before judging anything,
+                        // without blocking the loop while it does.
+                        settle_until = Some(tokio::time::Instant::now() + RESUME_SETTLE);
+                    }
+
+                    Event::NetworkOnline => {
+                        if !online {
+                            info!("network is up");
+                            app.event(corelog::Level::Info, None, "lifecycle", "network is up");
+                        }
+                        online = true;
+                        pins.set_online(true);
+                        app.set_network(NetworkState::Online);
+                        if !suspended {
+                            reconcile_now(&app, &mut supervisor).await;
+                            supervisor.refresh_all().await;
+                            pins.send(PinCommand::SyncAll(Trigger::Reconnect));
+                            pins.send(PinCommand::ReplayOutbox(None));
+                        }
+                    }
+
+                    Event::NetworkOffline => {
+                        if online {
+                            info!(
+                                code = Code::Offline.as_str(),
+                                "network is down; pausing remote work"
+                            );
+                            app.event(
+                                corelog::Level::Info,
+                                Some(Code::Offline),
+                                "lifecycle",
+                                "network is down; remote work deferred",
+                            );
+                        }
+                        online = false;
+                        pins.set_online(false);
+                        app.set_network(NetworkState::Offline);
+                        // The mount is deliberately left up: reads of cached
+                        // files keep working, and tearing it down would make
+                        // the directory vanish from under the user.
+                    }
+
+                    Event::ScreenLocked => {
+                        // The best available signal for "the user has finished",
+                        // which makes it a good moment to push a database they
+                        // just edited.
+                        if !suspended && online {
+                            pins.send(PinCommand::SyncAll(Trigger::ScreenLock));
+                        }
+                    }
+
+                    Event::ScreenUnlocked => debug!("screen unlocked"),
+                    }
+                }
+            }
+
+            _ = wait_until(settle_until) => {
+                settle_until = None;
+                // A mount that survived the suspend still has stale
+                // directory listings; dir_cache_time is 3 days.
+                reconcile_now(&app, &mut supervisor).await;
+                supervisor.refresh_all().await;
+                if online {
+                    pins.send(PinCommand::SyncAll(Trigger::Resume));
+                }
+            }
+
             _ = reconcile.tick() => {
-                if suspended {
-                    debug!("suspended; not touching mounts");
+                if suspended || settle_until.is_some() {
+                    debug!("suspended or settling; not touching mounts");
                     continue;
                 }
                 if !online {
@@ -118,85 +237,14 @@ pub async fn run(
                 reconcile_now(&app, &mut supervisor).await;
             }
 
-            _ = pin_tick.tick() => {
-                if suspended || !online {
-                    continue;
-                }
-                let config = app.config();
-                let now = tokio::time::Instant::now();
-
-                // Debounced local changes first: they are the most recent
-                // intent, and a sync covers the interval anyway.
-                for name in scheduler.debounced(now) {
-                    if let Some((remote, pin)) = find_pin(&config, &name) {
-                        pins::cycle(&app, &mut notifier, &remote, &pin, Trigger::LocalChange).await;
-                        scheduler.mark_run(&name, tokio::time::Instant::now());
-                    }
-                }
-
-                for (remote, name) in scheduler.due(&config, now) {
-                    if let Some((remote, pin)) = find_pin(&config, &name) {
-                        pins::cycle(&app, &mut notifier, &remote, &pin, Trigger::Interval).await;
-                        scheduler.mark_run(&name, tokio::time::Instant::now());
-                    } else {
-                        debug!(remote = %remote, pin = %name, "pin vanished before its turn");
-                    }
-                }
-
-                // Withdraw notifications whose conflict the user has dealt with.
-                pins::resolve_finished(&app, &mut notifier).await;
-            }
-
-            Some(pin_name) = pin_changes.recv() => {
-                debug!(pin = %pin_name, "local change noticed");
-                scheduler.note_change(&pin_name, tokio::time::Instant::now());
-            }
-
-            _ = reassert.tick() => {
-                // The conflict is still open, so say so again. This is what
-                // makes the alert persist rather than fire once.
-                pins::reassert(&app, &mut notifier).await;
-            }
-
             Some(control) = control_rx.recv() => {
                 match control {
-                    Control::SyncPins { pin } => {
-                        let config = app.config();
-                        let targets: Vec<(String, _)> = match &pin {
-                            Some(name) => find_pin(&config, name).into_iter().collect(),
-                            None => config
-                                .enabled_remotes()
-                                .flat_map(|r| {
-                                    r.pins
-                                        .iter()
-                                        .filter(|p| p.enabled)
-                                        .map(move |p| (r.name.clone(), p.clone()))
-                                })
-                                .collect(),
-                        };
-                        if targets.is_empty() {
-                            debug!(?pin, "no matching pin to sync");
-                        }
-                        for (remote, pin_config) in targets {
-                            pins::cycle(&app, &mut notifier, &remote, &pin_config, Trigger::Manual)
-                                .await;
-                            scheduler.mark_run(&pin_config.name, tokio::time::Instant::now());
-                        }
-                    }
+                    Control::SyncPins { pin } => pins.send(match pin {
+                        Some(name) => PinCommand::SyncPin(name),
+                        None => PinCommand::SyncAll(Trigger::Manual),
+                    }),
 
-                    Control::ReloadPins => {
-                        // The watched set follows the config, so rebuild it.
-                        let config = app.config();
-                        let (rx, watchers) = pinwatch::watch(&config, &app.paths);
-                        pin_changes = rx;
-                        _pin_watchers = watchers;
-                        let names: Vec<String> = config
-                            .enabled_remotes()
-                            .flat_map(|r| r.pins.iter().map(|p| p.name.clone()))
-                            .collect();
-                        scheduler.retain(&names);
-                        debug!(pins = names.len(), "pin watchers rebuilt");
-                    }
+                    Control::ReloadPins => pins.send(PinCommand::ReloadPins),
 
                     Control::Remount { remote } => {
                         let config = app.config();
@@ -230,9 +278,7 @@ pub async fn run(
                     // wait behind it.
                     Control::IndexRefresh => spawn_crawl(&app),
 
-                    Control::OutboxRetry { remote } => {
-                        replay_outbox_all(&app, &mut notifier, remote.as_deref()).await;
-                    }
+                    Control::OutboxRetry { remote } => pins.send(PinCommand::ReplayOutbox(remote)),
                 }
             }
 
@@ -242,120 +288,23 @@ pub async fn run(
                     tokio::spawn(async move { crawl_due_remotes(&app).await });
                 }
             }
-
-            Some(event) = lifecycle_rx.recv() => {
-                match event {
-                    Event::Suspending => {
-                        suspended = true;
-                        app.notifier().watchdog_suspend();
-                        app.set_daemon_state(DaemonState::Suspending);
-                        // Checkpoint only. A sync here would not fit inside
-                        // logind's delay window, and being killed halfway
-                        // through one is worse than not starting it.
-                        if let Err(e) = app.with_store(|s| s.heartbeat(chrono::Utc::now())) {
-                            debug!(error = %e, "could not checkpoint before suspend");
-                        }
-                        app.event(corelog::Level::Info, None, "lifecycle", "suspending");
-
-                        // Detach the FUSE mounts: a mount that is frozen or
-                        // hung on the network blocks its clients where the
-                        // freezer cannot reach them, and suspend then fails
-                        // and retries for minutes.
-                        supervisor.release_for_suspend(lifecycle::INHIBIT_BUDGET).await;
-                        for remote in &app.config().remotes {
-                            app.set_mount_status(&remote.name, supervisor.status(&remote.name));
-                        }
-                        // Done: let logind suspend now instead of waiting out
-                        // its delay. A new one is taken on resume.
-                        inhibitor = None;
-                    }
-
-                    Event::Resumed => {
-                        suspended = false;
-                        app.notifier().watchdog_resume();
-                        info!("resumed; re-checking mounts");
-                        app.event(corelog::Level::Info, None, "lifecycle", "resumed from suspend");
-
-                        if inhibitor.is_none()
-                            && let Some(conn) = &system_bus
-                        {
-                            inhibitor = lifecycle::inhibit_sleep(conn).await;
-                        }
-
-                        // Let the network settle before judging anything.
-                        tokio::time::sleep(RESUME_SETTLE).await;
-
-                        // A mount that survived the suspend still has stale
-                        // directory listings; dir_cache_time is 3 days.
-                        reconcile_now(&app, &mut supervisor).await;
-                        supervisor.refresh_all().await;
-                        sync_all_pins(&app, &mut notifier, &mut scheduler, Trigger::Resume).await;
-                    }
-
-                    Event::NetworkOnline => {
-                        if !online {
-                            info!("network is up");
-                            app.event(corelog::Level::Info, None, "lifecycle", "network is up");
-                        }
-                        online = true;
-                        app.set_network(NetworkState::Online);
-                        if !suspended {
-                            reconcile_now(&app, &mut supervisor).await;
-                            supervisor.refresh_all().await;
-                            sync_all_pins(
-                                &app,
-                                &mut notifier,
-                                &mut scheduler,
-                                Trigger::Reconnect,
-                            )
-                            .await;
-                            replay_outbox_all(&app, &mut notifier, None).await;
-                        }
-                    }
-
-                    Event::NetworkOffline => {
-                        if online {
-                            info!(
-                                code = Code::Offline.as_str(),
-                                "network is down; pausing remote work"
-                            );
-                            app.event(
-                                corelog::Level::Info,
-                                Some(Code::Offline),
-                                "lifecycle",
-                                "network is down; remote work deferred",
-                            );
-                        }
-                        online = false;
-                        app.set_network(NetworkState::Offline);
-                        // The mount is deliberately left up: reads of cached
-                        // files keep working, and tearing it down would make
-                        // the directory vanish from under the user.
-                    }
-
-                    Event::ScreenLocked => {
-                        // The best available signal for "the user has finished",
-                        // which makes it a good moment to push a database they
-                        // just edited.
-                        if !suspended && online {
-                            sync_all_pins(&app, &mut notifier, &mut scheduler, Trigger::ScreenLock)
-                                .await;
-                        }
-                    }
-
-                    Event::ScreenUnlocked => debug!("screen unlocked"),
-                }
-            }
         }
     }
 
     info!("stopping mounts");
-    let _ = &mut notifier;
     supervisor.stop_all().await;
     for remote in app.config().remotes.iter() {
         app.set_mount_status(&remote.name, supervisor.status(&remote.name));
     }
     debug!("mount supervisor stopped");
+}
+
+/// Completes at `deadline`, or never when there is none.
+async fn wait_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Reconcile once and publish the result where `status` can read it.
@@ -393,62 +342,6 @@ async fn reconcile_now(app: &Arc<App>, supervisor: &mut Supervisor) {
                 code = status.code.map(|c| c.as_str()).unwrap_or(""),
                 "{error}"
             );
-        }
-    }
-}
-
-/// Find a pin and its remote by name.
-fn find_pin(
-    config: &onedrive_rc_core::config::Config,
-    name: &str,
-) -> Option<(String, onedrive_rc_core::config::PinConfig)> {
-    config.enabled_remotes().find_map(|remote| {
-        remote
-            .pins
-            .iter()
-            .find(|p| p.enabled && p.name == name)
-            .map(|p| (remote.name.clone(), p.clone()))
-    })
-}
-
-/// Sync every enabled pin, for the triggers that are not about one pin.
-async fn sync_all_pins(
-    app: &Arc<App>,
-    notifier: &mut Notifier,
-    scheduler: &mut Scheduler,
-    trigger: Trigger,
-) {
-    let config = app.config();
-    for remote in config.enabled_remotes() {
-        for pin in remote.pins.iter().filter(|p| p.enabled) {
-            pins::cycle(app, notifier, &remote.name, pin, trigger).await;
-            scheduler.mark_run(&pin.name, tokio::time::Instant::now());
-        }
-    }
-}
-
-/// Replay queued offline writes: every enabled remote on reconnect, or just
-/// `only` when asked for by name (`onedrive-rc outbox retry`).
-async fn replay_outbox_all(app: &Arc<App>, notifier: &mut Notifier, only: Option<&str>) {
-    let config = app.config();
-    let paths = app.paths.clone();
-
-    for remote in config
-        .enabled_remotes()
-        .filter(|r| only.is_none_or(|name| name == r.name))
-    {
-        match outbox::replay(app, notifier, remote, &paths, chrono::Utc::now()).await {
-            Ok(stats) if stats.uploaded > 0 || stats.conflicted > 0 || stats.failed > 0 => {
-                info!(
-                    remote = %remote.name,
-                    uploaded = stats.uploaded,
-                    conflicted = stats.conflicted,
-                    failed = stats.failed,
-                    "outbox replay finished"
-                );
-            }
-            Ok(_) => {}
-            Err(e) => warn!(remote = %remote.name, error = %e, "outbox replay failed"),
         }
     }
 }
@@ -546,35 +439,11 @@ async fn crawl_one(app: &Arc<App>, remote: &onedrive_rc_core::config::RemoteConf
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
-    use onedrive_rc_core::VERSION;
+    use crate::test_support::{FakeSyncer, test_app};
     use onedrive_rc_core::config::Config;
-    use onedrive_rc_core::paths::Paths;
-    use onedrive_rc_core::state::Store;
-
-    use crate::sdnotify::Notifier;
-
-    fn test_app(home: &std::path::Path, config: Config) -> (Arc<App>, mpsc::Receiver<Control>) {
-        let paths = Paths::rooted(home);
-        let store = Store::open(&paths.state_db()).unwrap();
-        store
-            .daemon_started(std::process::id(), VERSION, chrono::Utc::now())
-            .unwrap();
-        let (reload_tx, _reload_rx) = mpsc::channel(1);
-        let (control_tx, control_rx) = mpsc::channel(1);
-        (
-            Arc::new(App::new(
-                paths,
-                store,
-                config,
-                None,
-                Notifier::from_env(),
-                reload_tx,
-                control_tx,
-            )),
-            control_rx,
-        )
-    }
 
     #[test]
     fn resume_settles_before_judging_a_mount() {
@@ -638,6 +507,175 @@ mod tests {
 
         let stopped = tokio::time::timeout(Duration::from_secs(30), handle).await;
         assert!(stopped.is_ok(), "the mount loop must shut down promptly");
+    }
+
+    // -- suspend and resume ---------------------------------------------------
+
+    /// A running loop with one fake "mount" (a `sleep` process) and a pin sync
+    /// that is still in flight.
+    struct Suspendable {
+        lifecycle_tx: mpsc::Sender<Event>,
+        pins: Arc<PinWorkerHandle>,
+        syncer: FakeSyncer,
+        mount_pid: u32,
+        loop_task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+        _shutdown: watch::Sender<bool>,
+    }
+
+    impl Suspendable {
+        /// `queued` events are in the channel before the loop first looks.
+        async fn start(sync_duration: Duration, queued: &[Event]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let config: Config = toml::from_str(
+                r#"
+                [[remote]]
+                name = "od"
+                mount_point = "~/OneDrive"
+
+                [[remote.pin]]
+                name = "keepass"
+                remote_path = "Keepass"
+                local_path = "~/keepass"
+                "#,
+            )
+            .unwrap();
+            let (app, control_rx) = test_app(dir.path(), config);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (lifecycle_tx, lifecycle_rx) = mpsc::channel(32);
+            for event in queued {
+                lifecycle_tx.send(*event).await.unwrap();
+            }
+
+            let child = tokio::process::Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mount_pid = child.id().unwrap();
+            let mut supervisor = Supervisor::new(app.paths.clone());
+            supervisor.adopt_for_test("od", child, dir.path().join("mnt"));
+
+            let syncer = FakeSyncer::new(sync_duration);
+            let pins = Arc::new(PinWorker::spawn(
+                Arc::clone(&app),
+                syncer.clone(),
+                shutdown_rx.clone(),
+            ));
+            let loop_task = {
+                let pins = Arc::clone(&pins);
+                tokio::spawn(async move {
+                    drive(
+                        app,
+                        control_rx,
+                        shutdown_rx,
+                        lifecycle_rx,
+                        supervisor,
+                        &pins,
+                    )
+                    .await;
+                })
+            };
+            Self {
+                lifecycle_tx,
+                pins,
+                syncer,
+                mount_pid,
+                loop_task,
+                _dir: dir,
+                _shutdown: shutdown_tx,
+            }
+        }
+
+        fn mount_is_running(&self) -> bool {
+            std::path::Path::new(&format!("/proc/{}", self.mount_pid)).exists()
+        }
+
+        async fn wait_for(&self, what: &str, condition: impl Fn(&Self) -> bool, limit: Duration) {
+            let began = Instant::now();
+            while !condition(self) {
+                assert!(began.elapsed() < limit, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    impl Drop for Suspendable {
+        fn drop(&mut self) {
+            self.loop_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn suspending_releases_the_mounts_in_time_while_a_sync_is_running() {
+        let t = Suspendable::start(Duration::from_secs(30), &[]).await;
+        t.wait_for(
+            "the first sync to start",
+            |t| t.syncer.started() == 1,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(t.mount_is_running());
+
+        let began = Instant::now();
+        t.lifecycle_tx.send(Event::Suspending).await.unwrap();
+        t.wait_for(
+            "the mount to be released",
+            |t| !t.mount_is_running(),
+            lifecycle::INHIBIT_BUDGET,
+        )
+        .await;
+
+        assert!(began.elapsed() < lifecycle::INHIBIT_BUDGET);
+        assert_eq!(
+            t.syncer.finished(),
+            0,
+            "the sync is left to finish by itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_sync_starts_between_suspending_and_resumed() {
+        let t = Suspendable::start(Duration::from_millis(10), &[]).await;
+        t.wait_for(
+            "the first sync to finish",
+            |t| t.syncer.finished() == 1,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        t.lifecycle_tx.send(Event::Suspending).await.unwrap();
+        t.wait_for(
+            "the mount to be released",
+            |t| !t.mount_is_running(),
+            lifecycle::INHIBIT_BUDGET,
+        )
+        .await;
+
+        t.pins.send(PinCommand::SyncAll(Trigger::ScreenLock));
+        t.pins.send(PinCommand::SyncPin("keepass".into()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(t.syncer.started(), 1);
+        assert!(t.pins.gate().suspended);
+    }
+
+    #[tokio::test]
+    async fn a_stale_suspending_followed_by_resumed_does_not_tear_the_mounts_down() {
+        // Both are already queued, as when the loop was too busy to read
+        // `Suspending` before the machine woke up again.
+        let t = Suspendable::start(
+            Duration::from_millis(10),
+            &[Event::Suspending, Event::Resumed],
+        )
+        .await;
+
+        // Short of RESUME_SETTLE, so nothing has reconciled yet either.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert!(t.mount_is_running(), "the mount must not be flapped");
+        assert!(!t.pins.gate().suspended);
+        assert!(t.syncer.started() >= 1, "and work carries on");
     }
 
     // -- index crawling ------------------------------------------------------

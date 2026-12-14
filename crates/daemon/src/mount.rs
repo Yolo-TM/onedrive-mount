@@ -311,6 +311,25 @@ impl Supervisor {
         }
     }
 
+    /// Register an arbitrary process as a live mount, so other modules' tests
+    /// can observe what suspend does to it. Held, so a reconcile does not
+    /// replace the stand-in with a real rclone.
+    #[cfg(test)]
+    pub(crate) fn adopt_for_test(&mut self, name: &str, child: Child, mount_point: PathBuf) {
+        self.held.insert(name.to_owned());
+        self.mounts.insert(
+            name.to_owned(),
+            MountEntry {
+                child,
+                mount_point,
+                args: Vec::new(),
+                started_at: tokio::time::Instant::now(),
+                mounted_since: None,
+                ever_healthy: true,
+            },
+        );
+    }
+
     pub fn status(&self, remote: &str) -> MountStatus {
         self.status
             .get(remote)

@@ -264,12 +264,27 @@ impl OfflineNoise {
     }
 }
 
+/// rclone's complaint when its mount point is already gone at exit.
+///
+/// Suspend detaches the mount with `fusermount -uz` before rclone has finished
+/// shutting down, so rclone's own unmount finds nothing to do and logs an
+/// error for what is the intended outcome.
+fn is_already_unmounted(msg: &str) -> bool {
+    msg.contains("Failed to unmount")
+        && (msg.contains("not found in /etc/mtab") || msg.contains("Invalid argument"))
+}
+
 fn emit(entry: &RcloneLine, remote: &str) {
     let code = classify(&entry.msg);
     let subject = format!("mount/{remote}");
     let msg = entry.msg.as_str();
     let object = entry.object.as_deref().unwrap_or("");
     let src = entry.source.as_deref().unwrap_or("");
+
+    if is_already_unmounted(msg) {
+        debug!(source = "rclone", remote = %remote, subject = %subject, "{msg}");
+        return;
+    }
 
     // rclone's levels, which are not quite ours: notice sits between info and
     // warning, and critical/emergency are both fatal.
@@ -644,6 +659,19 @@ mod tests {
     async fn rc_against_a_missing_socket_fails_without_hanging() {
         let err = rc(&paths(), "nope", "core/stats", &[]).await.unwrap_err();
         assert!(err.to_string().contains("no rc socket"), "{err:#}");
+    }
+
+    #[test]
+    fn an_already_gone_mount_is_not_an_error_but_other_unmount_failures_are() {
+        assert!(is_already_unmounted(
+            "Failed to unmount: fusermount: failed to unmount /mnt: Invalid argument"
+        ));
+        assert!(is_already_unmounted(
+            "Failed to unmount: /mnt not found in /etc/mtab"
+        ));
+        assert!(!is_already_unmounted(
+            "Failed to unmount: Device or resource busy"
+        ));
     }
 
     #[tokio::test]
