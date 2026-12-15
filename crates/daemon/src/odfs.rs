@@ -1561,7 +1561,14 @@ mod tests {
         std::fs::remove_dir_all(&backing).unwrap();
 
         let err = std::fs::read_to_string(mount_point.join("notes.txt")).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ENETDOWN), "{err:?}");
+        // The handler replies ENETDOWN, but buffered reads go through the page
+        // cache, and some kernels report a failed fill as a bare EIO instead of
+        // the filesystem's errno. Either way the read failed and no content
+        // was made up, which is what this test is about.
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::ENETDOWN | libc::EIO)),
+            "{err:?}"
+        );
 
         drop(session);
     }
